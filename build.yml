@@ -1,0 +1,438 @@
+name: Build Haris APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache signing key
+        uses: actions/cache@v4
+        with:
+          path: ks.jks
+          key: haris-ks-v1
+      - name: Build APK
+        run: |
+          set -e
+          mkdir -p proj/src/com/dua/haris
+          cat > proj/AndroidManifest.xml <<'HARIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.dua.haris">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <application android:label="Haris" android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CamService" android:exported="false" android:foregroundServiceType="camera" />
+              </application>
+          </manifest>
+          HARIS_EOF
+          cat > proj/src/com/dua/haris/CamService.java <<'HARIS_EOF'
+          package com.dua.haris;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.hardware.camera2.*;
+          import android.hardware.camera2.params.StreamConfigurationMap;
+          import android.media.*;
+          import android.net.wifi.WifiManager;
+          import android.os.*;
+          import android.util.Size;
+          import android.view.Surface;
+          import java.io.*;
+          import java.nio.ByteBuffer;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class CamService extends Service {
+              static final String CH = "haris";
+              HandlerThread ht;
+              Handler hh;
+              CameraDevice cam;
+              CameraCaptureSession sess;
+              ImageReader reader;
+              SurfaceTexture tex;
+              Surface dummy;
+              PowerManager.WakeLock wl;
+              WifiManager.WifiLock wfl;
+              SharedPreferences sp;
+              boolean alive = false;
+              int failures = 0;
+              final Runnable openR = new Runnable() { public void run() { open(); } };
+              final Runnable shotR = new Runnable() { public void run() { shot(); } };
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  sp = getSharedPreferences("haris", MODE_PRIVATE);
+                  ht = new HandlerThread("cam");
+                  ht.start();
+                  hh = new Handler(ht.getLooper());
+              }
+
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel c = new NotificationChannel(CH, "Haris", NotificationManager.IMPORTANCE_LOW);
+                      ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
+                  }
+                  Intent oi = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, oi, PendingIntent.FLAG_IMMUTABLE);
+                  Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH) : new Notification.Builder(this);
+                  nb.setContentTitle("\u062d\u0627\u0631\u0633 \u0634\u063a\u0627\u0644").setContentText("\u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0628\u062a\u0633\u062c\u0644").setSmallIcon(android.R.drawable.ic_menu_camera).setContentIntent(pi).setOngoing(true);
+                  Notification n = nb.build();
+                  if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 64);
+                  else startForeground(1, n);
+                  if (wl == null) {
+                      PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                      wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "haris:cam");
+                      wl.acquire();
+                      try {
+                          WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                          wfl = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "haris:wifi");
+                          wfl.acquire();
+                      } catch (Exception e) { }
+                  }
+                  if (!alive) {
+                      alive = true;
+                      if (intent != null) {
+                          sp.edit().putInt("count", 0).putLong("last", 0).putLong("maxgap", 0).putLong("started", System.currentTimeMillis()).putString("log", "").apply();
+                          log("\u0628\u062f\u0623");
+                      } else {
+                          log("\u0627\u062a\u0639\u0645\u0644\u0647 \u0631\u064a\u0633\u062a\u0627\u0631\u062a \u062a\u0644\u0642\u0627\u0626\u064a");
+                      }
+                      sp.edit().putBoolean("running", true).apply();
+                      hh.post(openR);
+                  }
+                  return START_STICKY;
+              }
+
+              void log(String s) {
+                  String t = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
+                  String[] old = sp.getString("log", "").split("\n");
+                  StringBuilder b = new StringBuilder();
+                  int from = Math.max(0, old.length - 7);
+                  for (int i = from; i < old.length; i++) if (old[i].length() > 0) b.append(old[i]).append("\n");
+                  b.append(t).append(" ").append(s);
+                  sp.edit().putString("log", b.toString()).apply();
+              }
+
+              void open() {
+                  if (!alive) return;
+                  try {
+                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      String id = null;
+                      for (String s : m.getCameraIdList()) {
+                          CameraCharacteristics c = m.getCameraCharacteristics(s);
+                          Integer f = c.get(CameraCharacteristics.LENS_FACING);
+                          if (f != null && f == CameraCharacteristics.LENS_FACING_BACK) { id = s; break; }
+                      }
+                      if (id == null) id = m.getCameraIdList()[0];
+                      StreamConfigurationMap map = m.getCameraCharacteristics(id).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                      Size best = null;
+                      for (Size s : map.getOutputSizes(ImageFormat.JPEG)) {
+                          if (s.getWidth() <= 1280 && s.getHeight() <= 960) {
+                              if (best == null || s.getWidth() * s.getHeight() > best.getWidth() * best.getHeight()) best = s;
+                          }
+                      }
+                      if (best == null) {
+                          for (Size s : map.getOutputSizes(ImageFormat.JPEG)) {
+                              if (best == null || s.getWidth() * s.getHeight() < best.getWidth() * best.getHeight()) best = s;
+                          }
+                      }
+                      Size prev = null;
+                      for (Size s : map.getOutputSizes(SurfaceTexture.class)) {
+                          if (prev == null || Math.abs(s.getWidth() * s.getHeight() - 307200) < Math.abs(prev.getWidth() * prev.getHeight() - 307200)) prev = s;
+                      }
+                      reader = ImageReader.newInstance(best.getWidth(), best.getHeight(), ImageFormat.JPEG, 2);
+                      reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                          public void onImageAvailable(ImageReader r) { onImage(r); }
+                      }, hh);
+                      tex = new SurfaceTexture(10);
+                      tex.setDefaultBufferSize(prev.getWidth(), prev.getHeight());
+                      dummy = new Surface(tex);
+                      m.openCamera(id, new CameraDevice.StateCallback() {
+                          public void onOpened(CameraDevice c) { cam = c; startSession(); }
+                          public void onDisconnected(CameraDevice c) { fail("\u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0627\u062a\u0641\u0635\u0644\u062a"); }
+                          public void onError(CameraDevice c, int e) { fail("\u062e\u0637\u0623 \u0643\u0627\u0645\u064a\u0631\u0627 " + e); }
+                      }, hh);
+                  } catch (Exception e) {
+                      fail("\u0641\u0634\u0644 \u0627\u0644\u0641\u062a\u062d: " + e);
+                  }
+              }
+
+              void startSession() {
+                  try {
+                      cam.createCaptureSession(Arrays.asList(dummy, reader.getSurface()), new CameraCaptureSession.StateCallback() {
+                          public void onConfigured(CameraCaptureSession s) {
+                              sess = s;
+                              try {
+                                  CaptureRequest.Builder b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+                                  b.addTarget(dummy);
+                                  b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                  s.setRepeatingRequest(b.build(), null, hh);
+                                  failures = 0;
+                                  log("\u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0627\u0634\u062a\u063a\u0644\u062a");
+                                  hh.postDelayed(shotR, 3000);
+                              } catch (Exception e) {
+                                  fail("\u0641\u0634\u0644 \u0627\u0644\u062a\u0634\u063a\u064a\u0644: " + e);
+                              }
+                          }
+                          public void onConfigureFailed(CameraCaptureSession s) { fail("\u0641\u0634\u0644 \u0636\u0628\u0637 \u0627\u0644\u062c\u0644\u0633\u0629"); }
+                      }, hh);
+                  } catch (Exception e) {
+                      fail("\u0641\u0634\u0644 \u0627\u0644\u062c\u0644\u0633\u0629: " + e);
+                  }
+              }
+
+              void shot() {
+                  if (!alive || sess == null || cam == null) return;
+                  try {
+                      CaptureRequest.Builder b = cam.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                      b.addTarget(reader.getSurface());
+                      b.set(CaptureRequest.JPEG_QUALITY, (byte) 70);
+                      b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                      sess.capture(b.build(), null, hh);
+                  } catch (Exception e) {
+                      fail("\u0641\u0634\u0644 \u0627\u0644\u062a\u0635\u0648\u064a\u0631: " + e);
+                      return;
+                  }
+                  hh.postDelayed(shotR, 10000);
+              }
+
+              void onImage(ImageReader r) {
+                  Image im = null;
+                  try {
+                      im = r.acquireLatestImage();
+                      if (im == null) return;
+                      ByteBuffer buf = im.getPlanes()[0].getBuffer();
+                      byte[] by = new byte[buf.remaining()];
+                      buf.get(by);
+                      save(by);
+                  } catch (Exception e) {
+                      log("\u0641\u0634\u0644 \u0627\u0644\u062d\u0641\u0638: " + e);
+                  } finally {
+                      if (im != null) im.close();
+                  }
+              }
+
+              void save(byte[] by) throws IOException {
+                  File d = getExternalFilesDir(null);
+                  if (d == null) d = getFilesDir();
+                  long now = System.currentTimeMillis();
+                  String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date(now));
+                  write(new File(d, "last.jpg"), by);
+                  write(new File(d, "cap_" + ts + ".jpg"), by);
+                  File[] all = d.listFiles();
+                  if (all != null) {
+                      Arrays.sort(all);
+                      int extra = 0;
+                      for (File f : all) if (f.getName().startsWith("cap_")) extra++;
+                      for (File f : all) {
+                          if (extra <= 30) break;
+                          if (f.getName().startsWith("cap_")) { f.delete(); extra--; }
+                      }
+                  }
+                  long last = sp.getLong("last", 0);
+                  long mg = sp.getLong("maxgap", 0);
+                  if (last > 0 && now - last > mg) mg = now - last;
+                  sp.edit().putInt("count", sp.getInt("count", 0) + 1).putLong("last", now).putLong("maxgap", mg).apply();
+              }
+
+              void write(File f, byte[] by) throws IOException {
+                  FileOutputStream o = new FileOutputStream(f);
+                  try { o.write(by); } finally { o.close(); }
+              }
+
+              void fail(String why) {
+                  log(why);
+                  closeAll();
+                  if (!alive) return;
+                  failures++;
+                  long wait = Math.min(60000, 5000L * failures);
+                  hh.removeCallbacks(shotR);
+                  hh.postDelayed(openR, wait);
+              }
+
+              void closeAll() {
+                  try { if (sess != null) sess.close(); } catch (Exception e) { }
+                  try { if (cam != null) cam.close(); } catch (Exception e) { }
+                  try { if (reader != null) reader.close(); } catch (Exception e) { }
+                  try { if (dummy != null) dummy.release(); } catch (Exception e) { }
+                  try { if (tex != null) tex.release(); } catch (Exception e) { }
+                  sess = null; cam = null; reader = null; dummy = null; tex = null;
+              }
+
+              @Override public void onDestroy() {
+                  alive = false;
+                  sp.edit().putBoolean("running", false).apply();
+                  hh.removeCallbacksAndMessages(null);
+                  closeAll();
+                  try { if (wl != null && wl.isHeld()) wl.release(); } catch (Exception e) { }
+                  try { if (wfl != null && wfl.isHeld()) wfl.release(); } catch (Exception e) { }
+                  ht.quitSafely();
+                  super.onDestroy();
+              }
+          }
+          HARIS_EOF
+          cat > proj/src/com/dua/haris/MainActivity.java <<'HARIS_EOF'
+          package com.dua.haris;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.File;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              TextView st;
+              ImageView img;
+              Button go;
+              SharedPreferences sp;
+              Handler h = new Handler(Looper.getMainLooper());
+              Runnable tick = new Runnable() { public void run() { refresh(); h.postDelayed(this, 3000); } };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  sp = getSharedPreferences("haris", MODE_PRIVATE);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(24, 24, 24, 24);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  ScrollView sv = new ScrollView(this);
+                  sv.addView(root);
+                  TextView t = new TextView(this);
+                  t.setText("\u062d\u0627\u0631\u0633 - \u0627\u062e\u062a\u0628\u0627\u0631 \u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0628\u0627\u0644\u0634\u0627\u0634\u0629 \u0627\u0644\u0645\u0637\u0641\u064a\u0629");
+                  t.setTextSize(20);
+                  root.addView(t);
+                  go = new Button(this);
+                  go.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { toggle(); } });
+                  root.addView(go);
+                  Button bt = new Button(this);
+                  bt.setText("\u0627\u0633\u062a\u062b\u0646\u0627\u0621 \u0645\u0646 \u062a\u0648\u0641\u064a\u0631 \u0627\u0644\u0628\u0637\u0627\u0631\u064a\u0629 (\u0645\u0647\u0645)");
+                  bt.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { battery(); } });
+                  root.addView(bt);
+                  st = new TextView(this);
+                  st.setTextSize(16);
+                  st.setPadding(0, 16, 0, 16);
+                  root.addView(st);
+                  img = new ImageView(this);
+                  img.setAdjustViewBounds(true);
+                  root.addView(img, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(sv);
+              }
+
+              @Override protected void onResume() { super.onResume(); h.post(tick); }
+              @Override protected void onPause() { super.onPause(); h.removeCallbacks(tick); }
+
+              boolean running() { return sp.getBoolean("running", false); }
+
+              void toggle() {
+                  if (running()) {
+                      stopService(new Intent(this, CamService.class));
+                      sp.edit().putBoolean("running", false).apply();
+                      refresh();
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.CAMERA, "android.permission.POST_NOTIFICATIONS"}, 1);
+                      else requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+                      return;
+                  }
+                  begin();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  if (r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) begin();
+                  else Toast.makeText(this, "\u0644\u0627\u0632\u0645 \u062a\u0633\u0645\u062d \u0644\u0644\u0643\u0627\u0645\u064a\u0631\u0627", Toast.LENGTH_LONG).show();
+              }
+
+              void begin() {
+                  Intent i = new Intent(this, CamService.class);
+                  i.setAction("start");
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                  refresh();
+              }
+
+              void battery() {
+                  try {
+                      Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (Exception e2) { }
+                  }
+              }
+
+              void refresh() {
+                  boolean run = running();
+                  go.setText(run ? "\u0625\u064a\u0642\u0627\u0641" : "\u062a\u0634\u063a\u064a\u0644 \u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627");
+                  long now = System.currentTimeMillis();
+                  long last = sp.getLong("last", 0);
+                  long started = sp.getLong("started", 0);
+                  SimpleDateFormat f = new SimpleDateFormat("HH:mm:ss", Locale.US);
+                  StringBuilder s = new StringBuilder();
+                  s.append(run ? "\u0627\u0644\u062d\u0627\u0644\u0629: \u0634\u063a\u0627\u0644\n" : "\u0627\u0644\u062d\u0627\u0644\u0629: \u0648\u0627\u0642\u0641\n");
+                  if (started > 0) s.append("\u0628\u062f\u0623: ").append(f.format(new Date(started))).append(" (\u0645\u0646 ").append((now - started) / 60000).append(" \u062f\u0642\u064a\u0642\u0629)\n");
+                  s.append("\u0639\u062f\u062f \u0627\u0644\u0635\u0648\u0631: ").append(sp.getInt("count", 0)).append("\n");
+                  if (last > 0) {
+                      long ago = (now - last) / 1000;
+                      s.append("\u0622\u062e\u0631 \u0635\u0648\u0631\u0629: ").append(f.format(new Date(last))).append(" (\u0645\u0646 ").append(ago).append(" \u062b\u0627\u0646\u064a\u0629)\n");
+                      if (run && ago > 60) s.append("\u062a\u062d\u0630\u064a\u0631: \u0645\u0641\u064a\u0634 \u0635\u0648\u0631 \u0628\u0642\u0627\u0644\u0647\u0627 \u0623\u0643\u062a\u0631 \u0645\u0646 \u062f\u0642\u064a\u0642\u0629!\n");
+                  }
+                  s.append("\u0623\u0637\u0648\u0644 \u0641\u062c\u0648\u0629 \u0628\u064a\u0646 \u0635\u0648\u0631\u062a\u064a\u0646: ").append(sp.getLong("maxgap", 0) / 1000).append(" \u062b\u0627\u0646\u064a\u0629\n");
+                  s.append("(\u0627\u0644\u0637\u0628\u064a\u0639\u064a \u062d\u0648\u0627\u0644\u064a 10 \u062b\u0648\u0627\u0646\u064a)\n\n\u0627\u0644\u0633\u062c\u0644:\n").append(sp.getString("log", ""));
+                  st.setText(s.toString());
+                  File d = getExternalFilesDir(null);
+                  if (d == null) d = getFilesDir();
+                  File lf = new File(d, "last.jpg");
+                  if (lf.exists()) {
+                      BitmapFactory.Options o = new BitmapFactory.Options();
+                      o.inSampleSize = 2;
+                      Bitmap bm = BitmapFactory.decodeFile(lf.getPath(), o);
+                      if (bm != null) img.setImageBitmap(bm);
+                  }
+              }
+          }
+          HARIS_EOF
+          cd proj
+          AJ=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)/android.jar
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          echo "android.jar=$AJ build-tools=$BT"
+          $BT/aapt2 link -o base.apk -I $AJ --manifest AndroidManifest.xml --min-sdk-version 24 --target-sdk-version 33 --version-code $GITHUB_RUN_NUMBER --version-name 1.$GITHUB_RUN_NUMBER
+          mkdir -p obj dex
+          javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath $AJ -d obj $(find src -name '*.java')
+          $BT/d8 --lib $AJ --min-api 24 --output dex $(find obj -name '*.class')
+          cd dex && zip -q ../base.apk classes.dex && cd ..
+          $BT/zipalign -f -p 4 base.apk aligned.apk
+          if [ ! -f ../ks.jks ]; then keytool -genkeypair -keystore ../ks.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=haris"; fi
+          $BT/apksigner sign --ks ../ks.jks --ks-pass pass:android --key-pass pass:android --out ../haris.apk aligned.apk
+          cd ..
+          ls -la haris.apk
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$GITHUB_RUN_NUMBER" haris.apk --title "Haris $GITHUB_RUN_NUMBER" --notes "Haris test build"
