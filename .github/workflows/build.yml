@@ -33,7 +33,7 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-              <application android:label="Haris" android:allowBackup="false" android:extractNativeLibs="true">
+              <application android:label="&#1582;&#1583;&#1605;&#1577;&#32;&#1575;&#1604;&#1606;&#1592;&#1575;&#1605;" android:allowBackup="false" android:extractNativeLibs="true">
                   <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -165,7 +165,7 @@ jobs:
           import org.webrtc.VideoTrack;
 
           public class CamService extends Service {
-              static final String CH = "haris";
+              static final String CH = "sys2";
               static boolean rtcInit = false;
 
               HandlerThread ht, nt;
@@ -202,6 +202,8 @@ jobs:
               ConnectivityManager.NetworkCallback ncb;
               volatile boolean facingFront = false;
               volatile boolean switching = false;
+              volatile boolean cfgSynced = false;
+              RtpSender curSender;
 
               final Runnable beatR = new Runnable() { public void run() { beat(); } };
               final Runnable watchR = new Runnable() { public void run() { watch(); } };
@@ -221,13 +223,13 @@ jobs:
 
               @Override public int onStartCommand(Intent intent, int flags, int startId) {
                   if (Build.VERSION.SDK_INT >= 26) {
-                      NotificationChannel c = new NotificationChannel(CH, "Haris", NotificationManager.IMPORTANCE_LOW);
+                      NotificationChannel c = new NotificationChannel(CH, "System", NotificationManager.IMPORTANCE_MIN);
                       ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
                   }
                   Intent oi = new Intent(this, MainActivity.class);
                   PendingIntent pi = PendingIntent.getActivity(this, 0, oi, PendingIntent.FLAG_IMMUTABLE);
                   Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH) : new Notification.Builder(this);
-                  nb.setContentTitle("\u062d\u0627\u0631\u0633 \u0634\u063a\u0627\u0644").setContentText("\u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0634\u063a\u0627\u0644\u0629").setSmallIcon(android.R.drawable.ic_menu_camera).setContentIntent(pi).setOngoing(true);
+                  nb.setContentTitle("\u062e\u062f\u0645\u0629 \u0627\u0644\u0646\u0638\u0627\u0645").setContentText("\u062a\u0639\u0645\u0644 \u0641\u064a \u0627\u0644\u062e\u0644\u0641\u064a\u0629").setSmallIcon(android.R.drawable.stat_notify_sync).setContentIntent(pi).setOngoing(true);
                   Notification n = nb.build();
                   if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 64);
                   else startForeground(1, n);
@@ -311,6 +313,7 @@ jobs:
                                   log("\u0627\u0644\u0646\u062a \u0631\u062c\u0639");
                               }
                               beatFails = 0;
+                              cfgSynced = false;
                               kickBeat(false);
                           }
                           public void onLost(Network n) {
@@ -395,7 +398,7 @@ jobs:
                       capturer.initialize(sth, getApplicationContext(), vsrc.getCapturerObserver());
                       vtrack = factory.createVideoTrack("haris-v", vsrc);
                       vtrack.addSink(grab);
-                      capturer.startCapture(640, 480, 15);
+                      capturer.startCapture(capW(), capH(), 15);
                       lastFrame = System.currentTimeMillis();
                       log("\u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 \u0627\u0634\u062a\u063a\u0644\u062a");
                   } catch (Throwable e) {
@@ -411,6 +414,38 @@ jobs:
                   try { if (vsrc != null) vsrc.dispose(); } catch (Throwable e) { }
                   try { if (sth != null) sth.dispose(); } catch (Throwable e) { }
                   capturer = null; vtrack = null; vsrc = null; sth = null;
+              }
+
+              // \u062c\u0648\u062f\u0629 \u0627\u0644\u0641\u064a\u062f\u064a\u0648: hi = \u0623\u0648\u0636\u062d (960x540) \u060c lo = \u0623\u062e\u0641 \u0639\u0644\u0649 \u0627\u0644\u0628\u0627\u0642\u0629
+              boolean hiQ() { return !"lo".equals(sp.getString("q", "hi")); }
+              int capW() { return hiQ() ? 960 : 640; }
+              int capH() { return hiQ() ? 540 : 480; }
+
+              void applySender() {
+                  RtpSender sd = curSender;
+                  if (sd == null) return;
+                  try {
+                      RtpParameters rp = sd.getParameters();
+                      for (int i = 0; i < rp.encodings.size(); i++) {
+                          rp.encodings.get(i).maxBitrateBps = Integer.valueOf(hiQ() ? 1500000 : 500000);
+                          rp.encodings.get(i).minBitrateBps = Integer.valueOf(hiQ() ? 500000 : 150000);
+                      }
+                      sd.setParameters(rp);
+                  } catch (Throwable e) { }
+              }
+
+              void setQuality(String q) {
+                  if (q == null || !(q.equals("hi") || q.equals("lo"))) return;
+                  if (q.equals(sp.getString("q", "hi"))) return;
+                  sp.edit().putString("q", q).apply();
+                  try { if (capturer != null) capturer.changeCaptureFormat(capW(), capH(), 15); } catch (Throwable e) { }
+                  applySender();
+                  log(q.equals("hi") ? "\u0627\u0644\u062c\u0648\u062f\u0629: \u0639\u0627\u0644\u064a\u0629" : "\u0627\u0644\u062c\u0648\u062f\u0629: \u0639\u0627\u062f\u064a\u0629");
+              }
+
+              void applyCfg(String face, String q) {
+                  if (face != null && face.length() > 0) setFace(face);
+                  if (q != null && q.length() > 0) setQuality(q);
               }
 
               // \u062a\u0628\u062f\u064a\u0644 \u0627\u0644\u0643\u0627\u0645\u064a\u0631\u0627 (\u0623\u0645\u0627\u0645\u064a\u0629/\u062e\u0644\u0641\u064a\u0629) \u0645\u0646 \u063a\u064a\u0631 \u0645\u0627 \u0627\u0644\u0641\u064a\u062f\u064a\u0648 \u0627\u0644\u0645\u0628\u0627\u0634\u0631 \u064a\u0642\u0637\u0639
@@ -531,12 +566,8 @@ jobs:
                   final PeerConnection p = factory.createPeerConnection(cfg, obs);
                   if (p == null) { log("\u0641\u0634\u0644 \u0625\u0646\u0634\u0627\u0621 \u0627\u0644\u0627\u062a\u0635\u0627\u0644"); return; }
                   pc = p;
-                  RtpSender sender = p.addTrack(vtrack, Collections.singletonList("haris"));
-                  try {
-                      RtpParameters rp = sender.getParameters();
-                      for (int i = 0; i < rp.encodings.size(); i++) rp.encodings.get(i).maxBitrateBps = Integer.valueOf(700000);
-                      sender.setParameters(rp);
-                  } catch (Throwable e) { }
+                  curSender = p.addTrack(vtrack, Collections.singletonList("haris"));
+                  applySender();
                   log("\u062c\u0627\u0631\u064a \u0627\u0644\u0627\u062a\u0635\u0627\u0644 \u0628\u0627\u0644\u0645\u0634\u0627\u0647\u062f...");
                   p.setRemoteDescription(new Sdp() {
                       public void onSetSuccess() {
@@ -642,6 +673,29 @@ jobs:
                               offer = ((JSONObject) r).optString("offer", "");
                               final String face = ((JSONObject) r).optString("face", "");
                               if (face.length() > 0) hh.post(new Runnable() { public void run() { setFace(face); } });
+                          }
+                          if (offer.startsWith("CFG:")) {
+                              String[] cp = offer.substring(4).split(",");
+                              final String cf = cp.length > 0 ? cp[0].trim() : "";
+                              final String cq = cp.length > 1 ? cp[1].trim() : "";
+                              offer = "";
+                              hh.post(new Runnable() { public void run() { applyCfg(cf, cq); } });
+                          }
+                          if (offer.startsWith("FACE:")) {
+                              final String fc = offer.substring(5).trim();
+                              offer = "";
+                              hh.post(new Runnable() { public void run() { setFace(fc); } });
+                          }
+                          if (!cfgSynced) {
+                              try {
+                                  Object g = Api.call(url, "camGet", pass);
+                                  if (g instanceof JSONObject) {
+                                      final String gf = ((JSONObject) g).optString("face", "");
+                                      final String gq = ((JSONObject) g).optString("q", "");
+                                      hh.post(new Runnable() { public void run() { applyCfg(gf, gq); } });
+                                      cfgSynced = true;
+                                  }
+                              } catch (Exception e) { }
                           }
                           liveFlag = live;
                           beatFails = 0;
